@@ -112,6 +112,9 @@ router.get('/', auth, async (req, res) => {
         if (sc > 0) {
           totalScore += Math.min(100, sc);
           scoredCount += 1;
+        } else if (pts > 0) {
+          totalScore += pts >= 30 ? 100 : pts >= 20 ? 85 : 75;
+          scoredCount += 1;
         }
         activityTitleSet.add(`${act.title}_${toDateKey(act.createdAt)}`);
       }
@@ -222,11 +225,12 @@ router.get('/', auth, async (req, res) => {
       return { skill: course.title, level: percentage, color };
     });
 
-    // 5. Recent Completed Activities (merge Activity + LevelProgress — up to 50 for full admin detail)
+    // 5. Recent Completed Activities (merge Activity + LevelProgress — exclude silent Active Lab Time heartbeat buckets from feed)
     const [recentActivitiesRaw, recentLevelsRaw] = await Promise.all([
       Activity.find({
         user: userId,
         type: { $in: ['quiz', 'lesson', 'game', 'assignment', 'focus'] },
+        category: { $ne: 'Active Lab Time' },
       })
         .sort({ createdAt: -1 })
         .limit(50)
@@ -317,8 +321,20 @@ router.get('/', auth, async (req, res) => {
           $group: {
             _id: null,
             totalPoints: { $sum: '$points' },
-            totalDuration: { $sum: '$duration' },
-            count: { $sum: 1 },
+            totalDuration: {
+              $sum: {
+                $cond: [
+                  { $gt: ['$duration', 0] },
+                  '$duration',
+                  { $cond: [{ $ne: ['$category', 'Active Lab Time'] }, 3, 0] },
+                ],
+              },
+            },
+            count: {
+              $sum: {
+                $cond: [{ $ne: ['$category', 'Active Lab Time'] }, 1, 0],
+              },
+            },
           },
         },
       ]),
@@ -344,9 +360,7 @@ router.get('/', auth, async (req, res) => {
     const labHoursNumeric = Number((totalMinutes / 60).toFixed(1));
 
     const estLifetimeMinutes = Math.round(
-      (globalStats.totalDuration || 0) +
-        (globalStats.totalDuration ? 0 : (globalStats.count || 0) * 4) +
-        (globalLevels.totalTimeSec || 0) / 60
+      (globalStats.totalDuration || 0) + (globalLevels.totalTimeSec || 0) / 60
     );
 
     res.json({

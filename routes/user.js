@@ -201,7 +201,19 @@ router.get('/list', [auth, admin], async (req, res) => {
           distinctActivityCount: {
             $size: {
               $setUnion: [
-                { $map: { input: '$activities', as: 'act', in: '$$act.title' } },
+                {
+                  $map: {
+                    input: {
+                      $filter: {
+                        input: '$activities',
+                        as: 'act',
+                        cond: { $ne: ['$$act.category', 'Active Lab Time'] }
+                      }
+                    },
+                    as: 'act',
+                    in: '$$act.title'
+                  }
+                },
                 []
               ]
             }
@@ -213,16 +225,66 @@ router.get('/list', [auth, admin], async (req, res) => {
               in: { $add: ['$$value', { $size: '$$this.subCourses' }] }
             }
           },
-          lastActivityAt: { $max: '$activities.createdAt' },
+          lastActivityAt: {
+            $max: {
+              $map: {
+                input: {
+                  $filter: {
+                    input: '$activities',
+                    as: 'act',
+                    cond: { $ne: ['$$act.category', 'Active Lab Time'] }
+                  }
+                },
+                as: 'act',
+                in: '$$act.createdAt'
+              }
+            }
+          },
           lastPoints: {
             $let: {
-              vars: { last: { $arrayElemAt: [{ $sortArray: { input: '$activities', sortBy: { createdAt: -1 } } }, 0] } },
+              vars: {
+                last: {
+                  $arrayElemAt: [
+                    {
+                      $sortArray: {
+                        input: {
+                          $filter: {
+                            input: '$activities',
+                            as: 'act',
+                            cond: { $ne: ['$$act.category', 'Active Lab Time'] }
+                          }
+                        },
+                        sortBy: { createdAt: -1 }
+                      }
+                    },
+                    0
+                  ]
+                }
+              },
               in: { $ifNull: ['$$last.points', 0] }
             }
           },
           lastActivityTitle: {
             $let: {
-              vars: { last: { $arrayElemAt: [{ $sortArray: { input: '$activities', sortBy: { createdAt: -1 } } }, 0] } },
+              vars: {
+                last: {
+                  $arrayElemAt: [
+                    {
+                      $sortArray: {
+                        input: {
+                          $filter: {
+                            input: '$activities',
+                            as: 'act',
+                            cond: { $ne: ['$$act.category', 'Active Lab Time'] }
+                          }
+                        },
+                        sortBy: { createdAt: -1 }
+                      }
+                    },
+                    0
+                  ]
+                }
+              },
               in: { $ifNull: ['$$last.title', 'No recent activity'] }
             }
           }
@@ -443,7 +505,7 @@ router.put('/instructor-profile', auth, async (req, res) => {
 });
 
 // @route   POST /api/user/heartbeat
-// @desc    Update current logged in user's lastSeen timestamp
+// @desc    Update current logged in user's lastSeen timestamp & accumulate active study minutes (anti-inflation)
 router.post('/heartbeat', auth, async (req, res) => {
   try {
     const now = new Date();
@@ -452,6 +514,49 @@ router.post('/heartbeat', auth, async (req, res) => {
     if (!updated || updated.isBlocked) {
       return res.status(401).json({ message: 'Account no longer active.' });
     }
+
+    // Track real active platform time into 3-hour session buckets (max 1 minute per 45s wall-clock to prevent multi-tab inflation)
+    const isActive = Boolean(req.body && req.body.active);
+    if (isActive) {
+      const latestSession = await Activity.findOne({
+        user: userId,
+        type: 'focus',
+        category: 'Active Lab Time',
+      })
+        .sort({ updatedAt: -1 })
+        .select('updatedAt')
+        .lean();
+
+      const msSinceLastMinute = latestSession?.updatedAt
+        ? now.getTime() - new Date(latestSession.updatedAt).getTime()
+        : Infinity;
+
+      if (msSinceLastMinute >= 45000) {
+        const y = now.getFullYear();
+        const m = String(now.getMonth() + 1).padStart(2, '0');
+        const d = String(now.getDate()).padStart(2, '0');
+        const bucketHour = String(Math.floor(now.getHours() / 3) * 3).padStart(2, '0');
+        const sessionTitle = `Platform Study Session (${y}-${m}-${d} ${bucketHour}:00)`;
+
+        await Activity.findOneAndUpdate(
+          {
+            user: userId,
+            type: 'focus',
+            category: 'Active Lab Time',
+            title: sessionTitle,
+          },
+          {
+            $inc: { duration: 1 },
+            $setOnInsert: {
+              points: 0,
+              score: 0,
+            },
+          },
+          { upsert: true, new: true }
+        );
+      }
+    }
+
     res.json({ success: true, lastSeen: now });
   } catch (err) {
     console.error('Heartbeat Error:', err.message);
