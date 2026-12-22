@@ -29,6 +29,7 @@ const { initInvaderSocket } = require("./sockets/invaderSocket");
 const { initClassroomSocket } = require("./sockets/classroomSocket");
 
 const app = express();
+app.set("trust proxy", 1);
 const server = http.createServer(app);
 
 // Initialize Sockets
@@ -39,6 +40,18 @@ const io = new Server(server, {
   },
 });
 
+app.set("io", io);
+
+// Per-user room registration for instant session revocation (e.g. account deletion / block)
+io.on("connection", (socket) => {
+  socket.on("user:register", (payload) => {
+    const uid = payload && payload.userId ? String(payload.userId) : null;
+    if (uid) {
+      socket.join(`user:${uid}`);
+    }
+  });
+});
+
 initSocket(io);
 initTugSocket(io);
 initMazeSocket(io);
@@ -47,8 +60,16 @@ initDinoSocket(io);
 initInvaderSocket(io);
 initClassroomSocket(io);
 
-// Middleware
-app.use(express.json());
+// Security headers & core middleware
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "geolocation=(), microphone=(), camera=()");
+  next();
+});
+app.use(express.json({ limit: "2mb" }));
 app.use(cors());
 
 // Routes
@@ -67,24 +88,21 @@ app.use("/api/calendar", calendarRoutes);
 app.use("/api/super-test", superTestRoutes);
 app.use("/api/classrooms", classroomRoutes);
 
-// Database Connection
-
-const uri = "mongodb+srv://nextteachnow:nextteachnow@cluster0.9fh0y26.mongodb.net/FutureLabDB?retryWrites=true&w=majority&appName=Cluster0"
-
+// Database Connection — credentials must come from environment variables (never hardcoded)
 const PORT = process.env.PORT || 5000;
-const MONGO_URI =
-  process.env.MONGO_URI || uri
-
-
-
+const MONGO_URI = process.env.MONGO_URI;
 
 // MongoDB connection with retry logic
 const connectDB = async () => {
+  if (!MONGO_URI) {
+    console.error("❌ CRITICAL: MONGO_URI environment variable is not set. Database disabled.");
+    return;
+  }
   try {
     await mongoose.connect(MONGO_URI, {
       serverSelectionTimeoutMS: 5000, // Timeout after 5s instead of 30s
     });
-    console.log(`✅ MongoDB Connected: ${MONGO_URI}`);
+    console.log(`✅ MongoDB Connected (${mongoose.connection.host}/${mongoose.connection.name})`);
   } catch (err) {
     console.error("❌ MongoDB connection error:", err.message);
     console.log(

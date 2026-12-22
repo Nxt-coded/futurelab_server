@@ -222,20 +222,55 @@ router.get('/', auth, async (req, res) => {
       return { skill: course.title, level: percentage, color };
     });
 
-    // 5. Recent Completed Activities (merge Activity + LevelProgress)
+    // 5. Recent Completed Activities (merge Activity + LevelProgress — up to 50 for full admin detail)
     const [recentActivitiesRaw, recentLevelsRaw] = await Promise.all([
       Activity.find({
         user: userId,
         type: { $in: ['quiz', 'lesson', 'game', 'assignment', 'focus'] },
       })
         .sort({ createdAt: -1 })
-        .limit(12)
+        .limit(50)
         .lean(),
       LevelProgress.find({ studentId: userId })
         .sort({ lastPlayedAt: -1 })
-        .limit(12)
+        .limit(50)
         .lean(),
     ]);
+
+    // Enrich skillMatrix with Activity categories & LevelProgress courses if Course list is sparse
+    const skillMap = new Map();
+    skillMatrix.forEach((s) => skillMap.set(s.skill.toLowerCase(), s));
+    const categoryBuckets = new Map();
+    recentActivitiesRaw.forEach((act) => {
+      const cat = (act.category || act.type || 'General').trim();
+      const prev = categoryBuckets.get(cat) || { count: 0, xp: 0 };
+      prev.count += 1;
+      prev.xp += Number(act.points) || 10;
+      categoryBuckets.set(cat, prev);
+    });
+    recentLevelsRaw.forEach((lp) => {
+      if (lp.bestStars > 0) {
+        const cat = (lp.concept || lp.courseKey || 'Coding').trim();
+        const prev = categoryBuckets.get(cat) || { count: 0, xp: 0 };
+        prev.count += 1;
+        prev.xp += lp.bestStars * 10;
+        categoryBuckets.set(cat, prev);
+      }
+    });
+    categoryBuckets.forEach((val, cat) => {
+      const key = cat.toLowerCase();
+      if (!skillMap.has(key)) {
+        const pct = Math.min(100, Math.max(15, val.count * 12));
+        skillMap.set(key, {
+          skill: cat.charAt(0).toUpperCase() + cat.slice(1),
+          level: pct,
+          count: val.count,
+          xp: val.xp,
+          color: 'bg-indigo-500',
+        });
+      }
+    });
+    const enrichedSkillMatrix = Array.from(skillMap.values()).slice(0, 8);
 
     const transformedActivities = [
       ...recentActivitiesRaw.map((act) => ({
@@ -255,6 +290,7 @@ router.get('/', auth, async (req, res) => {
             : '🎯',
         reward: act.points || 0,
         score: act.score || 0,
+        duration: act.duration || 0,
         createdAt: act.createdAt,
       })),
       ...recentLevelsRaw.map((lp) => ({
@@ -266,11 +302,12 @@ router.get('/', auth, async (req, res) => {
         reward: lp.bestStars * 10,
         score: lp.gradePoints || 0,
         stars: lp.bestStars || 0,
+        duration: Math.max(1, Math.round((lp.timeSpentSec || 60) / 60)),
         createdAt: lp.lastPlayedAt || lp.updatedAt,
       })),
     ]
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .slice(0, 12);
+      .slice(0, 50);
 
     // 6. Lifetime Stats (Global)
     const [lifetimeStats, lifetimeLevels] = await Promise.all([
@@ -306,9 +343,15 @@ router.get('/', auth, async (req, res) => {
     const gpa = scoredCount > 0 ? ((avgEfficiency / 100) * 4).toFixed(2) : '0.00';
     const labHoursNumeric = Number((totalMinutes / 60).toFixed(1));
 
+    const estLifetimeMinutes = Math.round(
+      (globalStats.totalDuration || 0) +
+        (globalStats.totalDuration ? 0 : (globalStats.count || 0) * 4) +
+        (globalLevels.totalTimeSec || 0) / 60
+    );
+
     res.json({
       studyData: cleanStudyData,
-      skillMatrix,
+      skillMatrix: enrichedSkillMatrix,
       recentActivities: transformedActivities,
       recentQuests,
       summary: {
@@ -321,12 +364,12 @@ router.get('/', auth, async (req, res) => {
       },
       lifetime: {
         totalPoints: Math.max(globalStats.totalPoints, globalLevels.totalStars * 10),
-        totalHours: Number(
-          (((globalStats.totalDuration || 0) * 60 + (globalLevels.totalTimeSec || 0)) / 3600).toFixed(1)
-        ),
+        totalHours: Number((estLifetimeMinutes / 60).toFixed(1)),
+        totalMinutes: estLifetimeMinutes,
         totalActivities: globalStats.count + globalLevels.clearedCount,
         completedCourses: completedCoursesCount,
         totalStars: globalLevels.totalStars,
+        lastActiveAt: transformedActivities[0]?.createdAt || null,
       },
     });
   } catch (err) {

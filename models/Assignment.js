@@ -56,4 +56,7 @@ assignmentSchema.set('toJSON', {
   }
 });
 
+assignmentSchema.index({ targetSchools: 1, createdAt: -1 });
+assignmentSchema.index({ user: 1, createdAt: -1 });
+
 module.exports = mongoose.model('Assignment', assignmentSchema);

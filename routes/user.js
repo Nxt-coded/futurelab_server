@@ -6,6 +6,8 @@ const multer = require('multer');
 const User = require('../models/User');
 const Activity = require('../models/Activity');
 const Course = require('../models/Course');
+const LevelProgress = require('../models/LevelProgress');
+const Classroom = require('../models/Classroom');
 const jwt = require('jsonwebtoken');
 const auth = require('../middleware/auth');
 const admin = require('../middleware/admin');
@@ -153,6 +155,14 @@ router.get('/list', [auth, admin], async (req, res) => {
         }
       },
       {
+        $lookup: {
+          from: 'levelprogresses',
+          localField: '_id',
+          foreignField: 'studentId',
+          as: 'levelProgress'
+        }
+      },
+      {
         $addFields: {
           totalXP: { $sum: '$activities.points' },
           averageScore: {
@@ -172,19 +182,36 @@ router.get('/list', [auth, admin], async (req, res) => {
               0
             ]
           },
-          missionsCompleted: {
+          courseMissionsCompleted: {
             $reduce: {
               input: '$courses',
               initialValue: 0,
               in: { $add: ['$$value', { $size: { $filter: { input: '$$this.subCourses', as: 'm', cond: '$$m.isCompleted' } } }] }
             }
           },
-          totalMissions: {
-            $cond: [
-              { $gt: [{ $size: '$courses' }, 0] },
-              { $reduce: { input: '$courses', initialValue: 0, in: { $add: ['$$value', { $size: '$$this.subCourses' }] } } },
-              20
-            ]
+          levelsCompletedCount: {
+            $size: {
+              $filter: {
+                input: '$levelProgress',
+                as: 'lp',
+                cond: { $gt: ['$$lp.bestStars', 0] }
+              }
+            }
+          },
+          distinctActivityCount: {
+            $size: {
+              $setUnion: [
+                { $map: { input: '$activities', as: 'act', in: '$$act.title' } },
+                []
+              ]
+            }
+          },
+          totalCourseMissions: {
+            $reduce: {
+              input: '$courses',
+              initialValue: 0,
+              in: { $add: ['$$value', { $size: '$$this.subCourses' }] }
+            }
           },
           lastActivityAt: { $max: '$activities.createdAt' },
           lastPoints: {
@@ -201,7 +228,25 @@ router.get('/list', [auth, admin], async (req, res) => {
           }
         }
       },
-      { $project: { activities: 0, courses: 0 } }
+      {
+        $addFields: {
+          missionsCompleted: {
+            $max: [
+              { $add: ['$courseMissionsCompleted', '$levelsCompletedCount'] },
+              '$distinctActivityCount'
+            ]
+          },
+          totalMissions: {
+            $max: [
+              '$totalCourseMissions',
+              { $add: ['$courseMissionsCompleted', '$levelsCompletedCount'] },
+              '$distinctActivityCount',
+              20
+            ]
+          }
+        }
+      },
+      { $project: { activities: 0, courses: 0, levelProgress: 0, courseMissionsCompleted: 0, levelsCompletedCount: 0, distinctActivityCount: 0, totalCourseMissions: 0 } }
     ]);
 
     res.json({ users, total, page: parseInt(page), totalPages: Math.ceil(total / parseInt(limit)) });
@@ -257,14 +302,27 @@ router.delete('/:id', [auth, admin], async (req, res) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
-    // Delete associated activities
-    await Activity.deleteMany({ user: req.params.id });
-    
-    // Delete associated course progress (if any)
-    await Course.deleteMany({ user: req.params.id });
+    // Delete associated activities, courses, level progress & classroom memberships
+    await Promise.all([
+      Activity.deleteMany({ user: req.params.id }),
+      Course.deleteMany({ user: req.params.id }),
+      LevelProgress.deleteMany({ studentId: req.params.id }),
+      Classroom.updateMany(
+        { studentIds: req.params.id },
+        { $pull: { studentIds: req.params.id } }
+      ),
+    ]);
 
     // Delete the user
     await User.findByIdAndDelete(req.params.id);
+
+    // Immediately push force-logout event to all connected sessions for this deleted user
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`user:${String(req.params.id)}`).emit('user:force_logout', {
+        reason: 'Your account has been removed by an administrator.',
+      });
+    }
 
     res.json({ message: 'User deleted successfully' });
   } catch (err) {
@@ -390,7 +448,10 @@ router.post('/heartbeat', auth, async (req, res) => {
   try {
     const now = new Date();
     const userId = req.user.id || req.user._id || (req.user.user && (req.user.user.id || req.user.user._id));
-    await User.findByIdAndUpdate(userId, { lastSeen: now });
+    const updated = await User.findByIdAndUpdate(userId, { lastSeen: now });
+    if (!updated || updated.isBlocked) {
+      return res.status(401).json({ message: 'Account no longer active.' });
+    }
     res.json({ success: true, lastSeen: now });
   } catch (err) {
     console.error('Heartbeat Error:', err.message);

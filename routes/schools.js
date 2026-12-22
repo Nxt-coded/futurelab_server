@@ -4,11 +4,14 @@ const School = require('../models/School');
 const auth = require('../middleware/auth');
 
 // @route   GET api/schools
-// @desc    Get all schools
+// @desc    Get all schools (public list — never expose private schoolCode!)
 // @access  Public
 router.get('/', async (req, res) => {
   try {
-    const schools = await School.find().sort({ name: 1 });
+    const schools = await School.find()
+      .select('name address _id isSuspended')
+      .sort({ name: 1 })
+      .lean();
     res.json(schools);
   } catch (err) {
     console.error(err.message);

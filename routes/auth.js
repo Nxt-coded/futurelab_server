@@ -1,12 +1,48 @@
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const nodemailer = require('nodemailer');
-
 const School = require('../models/School');
 const https = require('https');
+const { createRateLimiter } = require('../middleware/rateLimit');
+
+const loginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: 'Too many login attempts. Please wait 15 minutes and try again.',
+});
+
+const registerLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 15,
+  message: 'Too many sign-up attempts from this network. Please try again later.',
+});
+
+const resetLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 6,
+  message: 'Too many password reset attempts. Please wait 15 minutes.',
+});
+
+function hashPin(pin) {
+  return crypto.createHash('sha256').update(String(pin)).digest('hex');
+}
+
+function safeCompareHex(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 function paystackVerify(reference) {
   return new Promise((resolve, reject) => {
@@ -25,10 +61,10 @@ function paystackVerify(reference) {
   });
 }
 
-// Setup Nodemailer (Placeholder settings)
+// Setup Nodemailer
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST || 'smtp.ethereal.email',
-  port: process.env.SMTP_PORT || 587,
+  port: Number(process.env.SMTP_PORT) || 587,
   auth: {
     user: process.env.SMTP_USER || '',
     pass: process.env.SMTP_PASS || '',
@@ -36,25 +72,38 @@ const transporter = nodemailer.createTransport({
 });
 
 // Register
-router.post('/register', async (req, res) => {
+router.post('/register', registerLimiter, async (req, res) => {
   try {
-    const { fullName, email, password, schoolName, schoolCode } = req.body;
+    const { fullName, email, password, schoolName, schoolCode, grade, guardianConsent } = req.body;
+    const normalizedEmail = String(email || '').trim().toLowerCase();
 
-    // Check if user exists
-    let user = await User.findOne({ email });
+    if (!fullName || !normalizedEmail || !password) {
+      return res.status(400).json({ message: 'Full name, email, and password are required.' });
+    }
+    if (String(password).length < 8) {
+      return res.status(400).json({ message: 'Password must be at least 8 characters long.' });
+    }
+
+    // Check if user exists (case-insensitive)
+    let user = await User.findOne({
+      email: { $regex: new RegExp(`^${escapeRegex(normalizedEmail)}$`, 'i') }
+    });
     if (user) {
       return res.status(400).json({ message: 'User already exists' });
     }
 
     // School code validation (skip for Independent/Others users)
     if (schoolName && schoolName !== 'Independent') {
-        const school = await School.findOne({ name: schoolName });
-        if (!school) {
-            return res.status(400).json({ message: 'Selected school not found' });
-        }
-        if (school.schoolCode !== schoolCode) {
-            return res.status(400).json({ message: 'Invalid school access code' });
-        }
+      const school = await School.findOne({ name: schoolName });
+      if (!school) {
+        return res.status(400).json({ message: 'Selected school not found' });
+      }
+      if (school.isSuspended) {
+        return res.status(403).json({ message: 'This school is currently suspended. Contact your school administrator.' });
+      }
+      if (String(school.schoolCode).trim() !== String(schoolCode || '').trim()) {
+        return res.status(400).json({ message: 'Invalid school access code' });
+      }
     }
 
     // Hash password
@@ -63,32 +112,54 @@ router.post('/register', async (req, res) => {
 
     // Create user
     user = new User({
-      fullName,
-      email,
+      fullName: String(fullName).trim(),
+      email: normalizedEmail,
       password: hashedPassword,
-      schoolName,
+      schoolName: schoolName || 'Independent',
+      grade: grade ? String(grade).trim() : '',
+      guardianConsentAt: guardianConsent ? new Date() : null,
     });
 
     await user.save();
 
+    if (!process.env.JWT_SECRET) {
+      console.error('CRITICAL: JWT_SECRET is missing from environment variables.');
+      return res.status(500).json({ message: 'Authentication server misconfigured' });
+    }
+
     // Create JWT
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '30d' });
 
-    res.status(201).json({ token, user: { id: user._id, fullName, email, isAdmin: user.isAdmin } });
+    res.status(201).json({
+      token,
+      user: {
+        id: user._id,
+        fullName: user.fullName,
+        email: user.email,
+        grade: user.grade,
+        schoolName: user.schoolName,
+        isAdmin: user.isAdmin,
+      },
+    });
   } catch (err) {
     console.error('Registration Error:', err);
-    if (!process.env.JWT_SECRET) {
-      console.error('CRITICAL: JWT_SECRET is missing from environment variables.');
-    }
-    res.status(500).json({ message: 'Server error', detail: err.message });
+    res.status(500).json({ message: 'Server error' });
   }
 });
 
 // Register with prior Payment
-router.post('/register-with-payment', async (req, res) => {
+router.post('/register-with-payment', registerLimiter, async (req, res) => {
   try {
-    const { fullName, email, password, reference } = req.body;
-    
+    const { fullName, email, password, reference, grade, guardianConsent } = req.body;
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+
+    if (!fullName || !normalizedEmail || !password || !reference) {
+      return res.status(400).json({ message: 'Missing required registration details.' });
+    }
+    if (String(password).length < 8) {
+      return res.status(400).json({ message: 'Password must be at least 8 characters long.' });
+    }
+
     // 1. Verify Payment
     const result = await paystackVerify(reference);
     if (!result.status || result.data.status !== 'success') {
@@ -96,7 +167,9 @@ router.post('/register-with-payment', async (req, res) => {
     }
 
     // 2. Check User
-    let user = await User.findOne({ email: email.toLowerCase() });
+    let user = await User.findOne({
+      email: { $regex: new RegExp(`^${escapeRegex(normalizedEmail)}$`, 'i') }
+    });
     if (user) return res.status(400).json({ message: 'User already exists' });
 
     // 3. Subscription metadata
@@ -118,35 +191,57 @@ router.post('/register-with-payment', async (req, res) => {
     // 4. Create User
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
-    
-    user = new User({ 
-      fullName, 
-      email: email.toLowerCase(), 
-      password: hashedPassword, 
-      schoolName: 'Independent', 
+
+    user = new User({
+      fullName: String(fullName).trim(),
+      email: normalizedEmail,
+      password: hashedPassword,
+      schoolName: 'Independent',
+      grade: grade ? String(grade).trim() : '',
+      guardianConsentAt: guardianConsent ? new Date() : null,
       subscription,
-      selectedInstructor: metadata?.instructorId || null
+      selectedInstructor: metadata?.instructorId || null,
     });
     await user.save();
 
     // 5. Generate token
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '30d' });
-    res.status(201).json({ token, user: { id: user._id, fullName, email, isAdmin: user.isAdmin, subscription: user.subscription } });
-  } catch(err) {
+    res.status(201).json({
+      token,
+      user: {
+        id: user._id,
+        fullName: user.fullName,
+        email: user.email,
+        grade: user.grade,
+        isAdmin: user.isAdmin,
+        subscription: user.subscription,
+      },
+    });
+  } catch (err) {
     console.error('Register via Payment error:', err);
     res.status(500).json({ message: 'Server error during secure registration' });
   }
 });
 
 // Login
-router.post('/login', async (req, res) => {
+router.post('/login', loginLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
+    const normalizedEmail = String(email || '').trim().toLowerCase();
 
-    // Check user
-    const user = await User.findOne({ email });
+    if (!normalizedEmail || !password) {
+      return res.status(400).json({ message: 'Email and password are required' });
+    }
+
+    // Case-insensitive lookup to support legacy mixed-case emails seamlessly
+    const user = await User.findOne({
+      email: { $regex: new RegExp(`^${escapeRegex(normalizedEmail)}$`, 'i') }
+    });
     if (!user) {
       return res.status(400).json({ message: 'Invalid credentials' });
+    }
+    if (user.isBlocked) {
+      return res.status(403).json({ message: 'This account has been suspended. Please contact support.' });
     }
 
     // Check password
@@ -161,83 +256,142 @@ router.post('/login', async (req, res) => {
     }
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '30d' });
 
-    res.json({ token, user: { id: user._id, fullName: user.fullName, email: user.email, isAdmin: user.isAdmin } });
+    res.json({
+      token,
+      user: {
+        id: user._id,
+        fullName: user.fullName,
+        email: user.email,
+        grade: user.grade,
+        schoolName: user.schoolName,
+        isAdmin: user.isAdmin,
+      },
+    });
   } catch (err) {
     console.error('Login Error:', err);
-    res.status(500).json({ message: 'Server error', detail: err.message });
+    res.status(500).json({ message: 'Server error' });
   }
 });
 
-// Forgot Password - Send PIN
-router.post('/forgot-password', async (req, res) => {
+// Forgot Password - Generate & Email 6-digit single-use PIN
+router.post('/forgot-password', resetLimiter, async (req, res) => {
   try {
-    const { email } = req.body;
-    const user = await User.findOne({ email: email.toLowerCase() });
-
-    if (!user) {
-      return res.status(404).json({ message: 'User with this email does not exist' });
+    const normalizedEmail = String(req.body.email || '').trim().toLowerCase();
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: 'Please provide your email address.' });
     }
 
-    // Generate 6-digit PIN
-    const pin = Math.floor(100000 + Math.random() * 900000).toString();
-    user.resetPasswordToken = pin;
-    user.resetPasswordExpires = Date.now() + 3600000; // 1 hour
+    const user = await User.findOne({
+      email: { $regex: new RegExp(`^${escapeRegex(normalizedEmail)}$`, 'i') }
+    });
+
+    // Always return neutral response to prevent account enumeration
+    const neutralMessage = 'If an account exists for that email, a 6-digit reset PIN has been sent. It expires in 15 minutes.';
+
+    if (!user) {
+      return res.json({ message: neutralMessage });
+    }
+
+    // Generate cryptographically secure 6-digit PIN and store ONLY its SHA-256 hash
+    const pin = String(crypto.randomInt(100000, 1000000));
+    user.resetPasswordToken = hashPin(pin);
+    user.resetPasswordExpires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
+    user.resetPasswordAttempts = 0;
     await user.save();
 
-    console.log(`[AUTH] Password Reset PIN for ${email}: ${pin}`);
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(`[AUTH DEV] Password Reset PIN generated for ${user.email}: ${pin}`);
+    }
 
-    // Send Email
     const mailOptions = {
-      from: `"FutureLab Support" <${process.env.SMTP_USER || 'no-reply@futurelab.ai'}>`,
+      from: `"FutureLab Support" <${process.env.SMTP_USER || 'no-reply@futurelab.ng'}>`,
       to: user.email,
-      subject: 'Password Reset PIN',
-      text: `Your password reset PIN is: ${pin}. It expires in 1 hour.`,
+      subject: 'Your FutureLab Password Reset PIN',
+      text: `Your FutureLab password reset PIN is: ${pin}. This code expires in 15 minutes. If you did not request this, you can safely ignore this email.`,
       html: `
-        <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #ddd; border-radius: 10px;">
-          <h2 style="color: #4f46e5;">Password Reset</h2>
-          <p>You requested a password reset. Use the PIN below to proceed:</p>
-          <div style="font-size: 24px; font-weight: bold; color: #4f46e5; margin: 20px 0;">${pin}</div>
-          <p>This PIN expires in 1 hour.</p>
-          <p style="color: #666; font-size: 12px;">If you did not request this, please ignore this email.</p>
+        <div style="font-family: Arial, sans-serif; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; max-width: 480px;">
+          <h2 style="color: #4f46e5; margin-top: 0;">FutureLab Password Reset</h2>
+          <p>Use the 6-digit verification PIN below to reset your password:</p>
+          <div style="font-size: 32px; letter-spacing: 6px; font-weight: bold; color: #4f46e5; margin: 20px 0;">${pin}</div>
+          <p style="font-size: 13px; color: #475569;">This PIN expires in <strong>15 minutes</strong> and can only be used once.</p>
+          <p style="color: #94a3b8; font-size: 12px;">If you did not request this reset, please ignore this email — your password has not changed.</p>
         </div>
       `,
     };
 
     if (process.env.SMTP_PASS) {
       await transporter.sendMail(mailOptions);
+    } else if (process.env.NODE_ENV === 'production') {
+      console.error('[AUTH] SMTP_PASS is not configured in production; password reset email could not be delivered.');
     }
 
-    res.json({ message: 'PIN sent to email. Check your inbox (or server console if dev).' });
+    return res.json({ message: neutralMessage });
   } catch (err) {
     console.error('Forgot Password Error:', err);
-    res.status(500).json({ message: 'Error processing request', detail: err.message });
+    res.status(500).json({ message: 'Error processing password reset request' });
   }
 });
 
-// Reset Password - Simplified (No PIN)
-router.post('/reset-password', async (req, res) => {
+// Reset Password - Requires valid, unexpired, single-use 6-digit PIN
+router.post('/reset-password', resetLimiter, async (req, res) => {
   try {
-    const { email, newPassword } = req.body;
+    const normalizedEmail = String(req.body.email || '').trim().toLowerCase();
+    const pin = String(req.body.pin || '').trim();
+    const newPassword = String(req.body.newPassword || '');
 
-    const user = await User.findOne({ email: email.toLowerCase() });
-
-    if (!user) {
-      return res.status(404).json({ message: 'User not found' });
+    if (!normalizedEmail || !pin || !newPassword) {
+      return res.status(400).json({ message: 'Email, 6-digit verification PIN, and new password are required.' });
+    }
+    if (!/^\d{6}$/.test(pin)) {
+      return res.status(400).json({ message: 'Verification PIN must be a 6-digit number.' });
+    }
+    if (newPassword.length < 8) {
+      return res.status(400).json({ message: 'New password must be at least 8 characters long.' });
     }
 
-    // Hash new password
+    const user = await User.findOne({
+      email: { $regex: new RegExp(`^${escapeRegex(normalizedEmail)}$`, 'i') }
+    });
+
+    if (!user || !user.resetPasswordToken || !user.resetPasswordExpires) {
+      return res.status(400).json({ message: 'Invalid or expired reset PIN. Please request a new PIN.' });
+    }
+
+    if (user.resetPasswordExpires.getTime() < Date.now()) {
+      user.resetPasswordToken = undefined;
+      user.resetPasswordExpires = undefined;
+      user.resetPasswordAttempts = 0;
+      await user.save();
+      return res.status(400).json({ message: 'Reset PIN has expired. Please request a new PIN.' });
+    }
+
+    if ((user.resetPasswordAttempts || 0) >= 5) {
+      user.resetPasswordToken = undefined;
+      user.resetPasswordExpires = undefined;
+      user.resetPasswordAttempts = 0;
+      await user.save();
+      return res.status(429).json({ message: 'Too many invalid PIN attempts. Please request a new PIN.' });
+    }
+
+    const incomingHash = hashPin(pin);
+    if (!safeCompareHex(user.resetPasswordToken, incomingHash)) {
+      user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
+      await user.save();
+      return res.status(400).json({ message: 'Incorrect verification PIN. Please check your email and try again.' });
+    }
+
+    // Hash new password and invalidate PIN immediately (single-use)
     const salt = await bcrypt.genSalt(10);
     user.password = await bcrypt.hash(newPassword, salt);
-    
-    // Clear reset tokens just in case
     user.resetPasswordToken = undefined;
     user.resetPasswordExpires = undefined;
+    user.resetPasswordAttempts = 0;
     await user.save();
 
-    res.json({ message: 'Password reset successful. You can now log in.' });
+    return res.json({ message: 'Password reset successful. You can now sign in with your new password.' });
   } catch (err) {
     console.error('Reset Password Error:', err);
-    res.status(500).json({ message: 'Error resetting password', detail: err.message });
+    res.status(500).json({ message: 'Error resetting password' });
   }
 });
 

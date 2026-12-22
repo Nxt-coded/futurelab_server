@@ -2,21 +2,31 @@ const express = require('express');
 const router = express.Router();
 const Assignment = require('../models/Assignment');
 const Activity = require('../models/Activity');
-const jwt = require('jsonwebtoken');
 const User = require('../models/User');
-
 const auth = require('../middleware/auth');
 
+function sanitizeAssignmentForStudent(taskObj) {
+  if (!Array.isArray(taskObj.questions)) return taskObj;
+  return {
+    ...taskObj,
+    questions: taskObj.questions.map((q) => ({
+      _id: q._id,
+      text: q.text,
+      options: q.options,
+      // correctAnswer intentionally stripped from student responses
+    })),
+  };
+}
+
 // @route   GET /api/assignments
-// @desc    Get all shared assignments + user specific status
+// @desc    Get all shared assignments + user specific status (strips answers for students)
 router.get('/', auth, async (req, res) => {
   try {
-    // 0. Fetch the full user object to get schoolName
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ message: 'User not found' });
 
-    // 1. Fetch filtered assignments
-    // Logic: General/Global OR My School (Case Insensitive) OR I am the creator
+    const isStaff = Boolean(user.isAdmin || user.isSchoolAdmin || user.isInstructor);
+
     const query = {
       $or: [
         { targetSchools: { $in: ['General', 'Global', 'general', 'global'] } },
@@ -25,28 +35,25 @@ router.get('/', auth, async (req, res) => {
       ]
     };
 
-    // If Super Admin, show everything
     if (user.isAdmin) {
       delete query.$or;
     }
-    
-    console.log(`[Assignments] Fetching for user: ${user.fullName}, School: "${user.schoolName}"`);
-    console.log(`[Assignments] Query:`, JSON.stringify(query));
-    
+
     const assignments = await Assignment.find(query).sort({ createdAt: -1 });
-    console.log(`[Assignments] Found ${assignments.length} assignments.`);
-    
-    // 2. Fetch the current user's assignment completions
-    const activities = await Activity.find({ 
-      user: req.user.id, 
-      type: 'assignment' 
+
+    const activities = await Activity.find({
+      user: req.user.id,
+      type: 'assignment'
     });
 
-    // 3. Merge data
     const enrichedAssignments = assignments.map(task => {
       const completion = activities.find(act => act.title === task.title);
-      const taskObj = task.toJSON();
-      
+      let taskObj = task.toJSON();
+
+      if (!isStaff) {
+        taskObj = sanitizeAssignmentForStudent(taskObj);
+      }
+
       if (completion) {
         return {
           ...taskObj,
@@ -74,7 +81,7 @@ router.post('/', auth, async (req, res) => {
     if (!user || (!user.isAdmin && !user.isSchoolAdmin && !user.isInstructor)) {
       return res.status(403).json({ message: 'Only instructors and admins can create assignments' });
     }
-    
+
     const newAssignment = new Assignment({
       title,
       subject,
@@ -96,37 +103,64 @@ router.post('/', auth, async (req, res) => {
 });
 
 // @route   PUT /api/assignments/:id
-// @desc    Update assignment (Template vs Progress)
+// @desc    Submit quiz answers (server-side graded) OR edit master template (staff/creator only)
 router.put('/:id', auth, async (req, res) => {
   try {
     let assignment = await Assignment.findById(req.params.id);
     if (!assignment) return res.status(404).json({ message: 'Assignment not found' });
 
-    // SCENARIO A: User is submitting personal progress (Take Quiz)
-    if (req.body.score !== undefined || (req.body.status === 'Completed' && !req.body.questions)) {
-      // Log personal activity
+    const currentUser = await User.findById(req.user.id);
+    const isStaff = Boolean(currentUser && (currentUser.isAdmin || currentUser.isSchoolAdmin || currentUser.isInstructor));
+
+    // SCENARIO A: Student submitting quiz answers (graded authoritatively on server)
+    if (req.body.answers !== undefined || req.body.score !== undefined || (req.body.status === 'Completed' && !req.body.questions)) {
+      let computedScore = 0;
+      let correctCount = 0;
+      const totalQuestions = Array.isArray(assignment.questions) ? assignment.questions.length : 0;
+
+      if (totalQuestions > 0 && req.body.answers && typeof req.body.answers === 'object') {
+        assignment.questions.forEach((q, idx) => {
+          const submitted = Array.isArray(req.body.answers)
+            ? req.body.answers[idx]
+            : req.body.answers[idx] ?? req.body.answers[String(idx)];
+          if (Number(submitted) === Number(q.correctAnswer)) {
+            correctCount += 1;
+          }
+        });
+        computedScore = Math.round((correctCount / totalQuestions) * 100);
+      } else if (totalQuestions === 0) {
+        computedScore = Math.max(0, Math.min(100, Number(req.body.score) || 0));
+      } else {
+        return res.status(400).json({ message: 'Quiz answers are required for server grading.' });
+      }
+
+      const earnedPoints = Math.round((assignment.points || 50) * (computedScore / 100));
+
       const activity = new Activity({
         user: req.user.id,
         type: 'assignment',
         title: assignment.title,
         category: assignment.subject,
-        points: assignment.points || 50,
-        score: req.body.score || 0
+        points: earnedPoints,
+        score: computedScore
       });
       await activity.save();
-      
-      // Return the hypothetical updated task for the frontend state
+
+      const safeTask = isStaff ? assignment.toJSON() : sanitizeAssignmentForStudent(assignment.toJSON());
+
       return res.json({
-        ...assignment.toJSON(),
-        status: 'Completed',
-        score: req.body.score
+        ...safeTask,
+        status: computedScore >= 70 ? 'Completed' : 'In Progress',
+        score: computedScore,
+        correctCount,
+        totalQuestions,
+        earnedPoints
       });
     }
 
-    // SCENARIO B: User is trying to edit the master template
-    // Check ownership
-    if (assignment.user.toString() !== req.user.id) {
-      return res.status(401).json({ message: 'Only the creator can edit this template' });
+    // SCENARIO B: Staff/creator editing the master template
+    if (assignment.user.toString() !== req.user.id && !(currentUser && currentUser.isAdmin)) {
+      return res.status(403).json({ message: 'Only the creator or an admin can edit this template' });
     }
 
     assignment = await Assignment.findByIdAndUpdate(
@@ -152,9 +186,9 @@ router.delete('/:id', auth, async (req, res) => {
       return res.status(404).json({ message: 'Assignment not found' });
     }
 
-    // Check ownership
-    if (assignment.user.toString() !== req.user.id) {
-      return res.status(401).json({ message: 'Not authorized' });
+    const currentUser = await User.findById(req.user.id);
+    if (assignment.user.toString() !== req.user.id && !(currentUser && currentUser.isAdmin)) {
+      return res.status(403).json({ message: 'Not authorized' });
     }
 
     await Assignment.findByIdAndDelete(req.params.id);

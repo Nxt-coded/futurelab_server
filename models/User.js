@@ -36,6 +36,8 @@ const userSchema = new mongoose.Schema({
   isBlocked: { type: Boolean, default: false },
   resetPasswordToken: String,
   resetPasswordExpires: Date,
+  resetPasswordAttempts: { type: Number, default: 0 },
+  guardianConsentAt: { type: Date, default: null },
   subscription: {
     plan: { type: String, enum: ['3months', '6months', '1year', null], default: null },
     status: { type: String, enum: ['active', 'inactive', 'pending', null], default: null },
@@ -85,5 +87,9 @@ const userSchema = new mongoose.Schema({
     default: Date.now,
   },
 }, { timestamps: true });
+
+userSchema.index({ schoolName: 1, grade: 1 });
+userSchema.index({ lastSeen: -1 });
+userSchema.index({ isInstructor: 1, isBlocked: 1 });
 
 module.exports = mongoose.model('User', userSchema);
