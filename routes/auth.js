@@ -223,10 +223,45 @@ router.post('/register-with-payment', registerLimiter, async (req, res) => {
   }
 });
 
-// Login
+// Login (supports email + password OR 5-character alphanumeric student loginCode)
 router.post('/login', loginLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password, loginCode } = req.body;
+    const normalizedCode = String(loginCode || '').trim().toUpperCase();
+
+    if (normalizedCode) {
+      if (!/^[A-Z0-9]{5}$/.test(normalizedCode)) {
+        return res.status(400).json({ message: 'Please enter a valid 5-character alphanumeric student code.' });
+      }
+
+      const user = await User.findOne({ loginCode: normalizedCode });
+      if (!user) {
+        return res.status(400).json({ message: 'Invalid student login code.' });
+      }
+      if (user.isBlocked) {
+        return res.status(403).json({ message: 'This account has been suspended. Please contact support.' });
+      }
+
+      if (!process.env.JWT_SECRET) {
+        throw new Error('JWT_SECRET is not defined');
+      }
+      const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '30d' });
+
+      return res.json({
+        token,
+        user: {
+          id: user._id,
+          fullName: user.fullName,
+          email: user.email,
+          grade: user.grade,
+          schoolName: user.schoolName,
+          isAdmin: user.isAdmin,
+          loginCode: user.loginCode,
+          needsProfileSetup: Boolean(user.needsProfileSetup),
+        },
+      });
+    }
+
     const normalizedEmail = String(email || '').trim().toLowerCase();
 
     if (!normalizedEmail || !password) {
@@ -265,6 +300,7 @@ router.post('/login', loginLimiter, async (req, res) => {
         grade: user.grade,
         schoolName: user.schoolName,
         isAdmin: user.isAdmin,
+        loginCode: user.loginCode,
       },
     });
   } catch (err) {

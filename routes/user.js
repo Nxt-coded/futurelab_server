@@ -1,5 +1,7 @@
 const express = require('express');
 const router = express.Router();
+const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const cloudinary = require('cloudinary').v2;
 const { CloudinaryStorage } = require('multer-storage-cloudinary');
 const multer = require('multer');
@@ -77,6 +79,9 @@ router.put('/profile', auth, async (req, res) => {
     user.fullName = fullName || user.fullName;
     user.grade = grade || user.grade;
     user.schoolName = schoolName !== undefined ? schoolName : user.schoolName;
+    if (user.needsProfileSetup) {
+      user.needsProfileSetup = false;
+    }
 
     await user.save();
     res.json(user);
@@ -112,7 +117,7 @@ router.post('/avatar', [auth, upload.single('avatar')], async (req, res) => {
 // @desc    Get paginated users with filtering and aggregated progress (Admin Only)
 router.get('/list', [auth, admin], async (req, res) => {
   try {
-    const { name, school, grade, page = 1, limit = 20 } = req.query;
+    const { name, school, grade, codeOnly, profileStatus, givenOut, page = 1, limit = 20 } = req.query;
     const currentUser = await User.findById(req.user.id);
     let matchQuery = {};
 
@@ -127,6 +132,19 @@ router.get('/list', [auth, admin], async (req, res) => {
 
     if (name) matchQuery.fullName = { $regex: name, $options: 'i' };
     if (grade) matchQuery.grade = { $regex: grade, $options: 'i' };
+    if (codeOnly === 'true') {
+      matchQuery.loginCode = { $exists: true, $nin: [null, ''] };
+    }
+    if (profileStatus === 'pending') {
+      matchQuery.needsProfileSetup = true;
+    } else if (profileStatus === 'updated') {
+      matchQuery.needsProfileSetup = { $ne: true };
+    }
+    if (givenOut === 'true') {
+      matchQuery.codeGivenOut = true;
+    } else if (givenOut === 'false') {
+      matchQuery.codeGivenOut = { $ne: true };
+    }
 
     const skip = (parseInt(page) - 1) * parseInt(limit);
     const total = await User.countDocuments(matchQuery);
@@ -561,6 +579,194 @@ router.post('/heartbeat', auth, async (req, res) => {
   } catch (err) {
     console.error('Heartbeat Error:', err.message);
     res.status(500).json({ message: 'Server Error' });
+  }
+});
+
+const LOGIN_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+async function generateUniqueLoginCode(usedSet = null) {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    let code = '';
+    for (let i = 0; i < 5; i += 1) {
+      code += LOGIN_CODE_CHARS[crypto.randomInt(0, LOGIN_CODE_CHARS.length)];
+    }
+    if (usedSet && usedSet.has(code)) continue;
+    const exists = await User.exists({ loginCode: code });
+    if (!exists) {
+      if (usedSet) usedSet.add(code);
+      return code;
+    }
+  }
+  throw new Error('Could not generate a unique 5-character login code');
+}
+
+// @route   POST /api/user/create-students-batch
+// @desc    Admin creates 10 default students with unique 5-char codes
+router.post('/create-students-batch', [auth, admin], async (req, res) => {
+  try {
+    const currentUser = await User.findById(req.user.id);
+    if (!currentUser) {
+      return res.status(401).json({ message: 'Unauthorized' });
+    }
+
+    const count = Math.min(25, Math.max(1, Number(req.body?.count) || 10));
+    const assignedSchool =
+      currentUser.isSchoolAdmin && !currentUser.isAdmin
+        ? (currentUser.schoolName || 'Independent')
+        : (String(req.body?.schoolName || '').trim() || 'Independent');
+
+    const usedCodes = new Set();
+    const salt = await bcrypt.genSalt(10);
+    const docs = [];
+
+    for (let i = 0; i < count; i += 1) {
+      const loginCode = await generateUniqueLoginCode(usedCodes);
+      const hashedPassword = await bcrypt.hash(crypto.randomBytes(16).toString('hex'), salt);
+      docs.push({
+        fullName: `FutureLab Student ${loginCode}`,
+        email: `${loginCode.toLowerCase()}@student.futurelab.ng`,
+        password: hashedPassword,
+        avatarUrl: `https://api.dicebear.com/9.x/adventurer/svg?seed=${loginCode}`,
+        grade: 'Others',
+        schoolName: assignedSchool,
+        loginCode,
+        needsProfileSetup: true,
+        codeGivenOut: false,
+        guardianConsentAt: new Date(),
+      });
+    }
+
+    const created = await User.insertMany(docs);
+    res.status(201).json({
+      message: `${created.length} students created successfully`,
+      users: created.map((u) => ({
+        _id: u._id,
+        fullName: u.fullName,
+        email: u.email,
+        avatarUrl: u.avatarUrl,
+        grade: u.grade,
+        schoolName: u.schoolName,
+        loginCode: u.loginCode,
+        needsProfileSetup: u.needsProfileSetup,
+        codeGivenOut: u.codeGivenOut,
+        createdAt: u.createdAt,
+      })),
+    });
+  } catch (err) {
+    console.error('Batch Create Students Error:', err);
+    res.status(500).json({ message: 'Server error while creating students batch' });
+  }
+});
+
+// @route   PUT /api/user/:id/code-status
+// @desc    Mark a student login code as Given Out or Not Given Out Yet
+router.put('/:id/code-status', [auth, admin], async (req, res) => {
+  try {
+    const currentUser = await User.findById(req.user.id);
+    if (!currentUser) {
+      return res.status(401).json({ message: 'Unauthorized' });
+    }
+
+    const target = await User.findById(req.params.id);
+    if (!target) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    if (
+      currentUser.isSchoolAdmin &&
+      !currentUser.isAdmin &&
+      currentUser.schoolName &&
+      target.schoolName?.toLowerCase() !== currentUser.schoolName.toLowerCase()
+    ) {
+      return res.status(403).json({ message: 'Access denied for this school.' });
+    }
+
+    target.codeGivenOut =
+      typeof req.body?.codeGivenOut === 'boolean'
+        ? req.body.codeGivenOut
+        : !target.codeGivenOut;
+    await target.save();
+
+    res.json({ _id: target._id, codeGivenOut: target.codeGivenOut });
+  } catch (err) {
+    console.error('Code Status Update Error:', err);
+    res.status(500).json({ message: 'Server error updating code status' });
+  }
+});
+
+// @route   POST /api/user/create-student
+// @desc    Admin creates a student account and generates a unique 5-char alphanumeric login code
+router.post('/create-student', [auth, admin], async (req, res) => {
+  try {
+    const currentUser = await User.findById(req.user.id);
+    if (!currentUser) {
+      return res.status(401).json({ message: 'Unauthorized' });
+    }
+
+    const { fullName, email, password, grade, schoolName } = req.body;
+    const trimmedName = String(fullName || '').trim();
+    if (!trimmedName) {
+      return res.status(400).json({ message: 'Student full name is required.' });
+    }
+
+    const loginCode = await generateUniqueLoginCode();
+
+    const trimmedEmail = String(email || '').trim().toLowerCase();
+    const finalEmail = trimmedEmail || `${loginCode.toLowerCase()}@student.futurelab.ng`;
+
+    const existingEmail = await User.findOne({
+      email: { $regex: new RegExp(`^${finalEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+    });
+    if (existingEmail) {
+      return res.status(400).json({ message: 'A user with this email already exists.' });
+    }
+
+    const rawPassword = String(password || '').trim();
+    if (rawPassword && rawPassword.length < 8) {
+      return res.status(400).json({ message: 'Optional password must be at least 8 characters long.' });
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(
+      rawPassword || crypto.randomBytes(16).toString('hex'),
+      salt
+    );
+
+    const assignedSchool =
+      currentUser.isSchoolAdmin && !currentUser.isAdmin
+        ? (currentUser.schoolName || 'Independent')
+        : (String(schoolName || '').trim() || 'Independent');
+
+    const student = new User({
+      fullName: trimmedName,
+      email: finalEmail,
+      password: hashedPassword,
+      loginCode,
+      grade: String(grade || '').trim(),
+      schoolName: assignedSchool,
+      guardianConsentAt: new Date(),
+    });
+
+    await student.save();
+
+    res.status(201).json({
+      message: 'Student created successfully',
+      user: {
+        _id: student._id,
+        fullName: student.fullName,
+        email: student.email,
+        loginCode: student.loginCode,
+        grade: student.grade,
+        schoolName: student.schoolName,
+        isAdmin: student.isAdmin,
+        isSchoolAdmin: student.isSchoolAdmin,
+        isInstructor: student.isInstructor,
+        createdAt: student.createdAt,
+      },
+    });
+  } catch (err) {
+    console.error('Create Student Error:', err);
+    res.status(500).json({ message: 'Server error while creating student' });
   }
 });
 

@@ -14,6 +14,21 @@ const userSchema = new mongoose.Schema({
     type: String,
     required: true,
   },
+  loginCode: {
+    type: String,
+    unique: true,
+    sparse: true,
+    uppercase: true,
+    trim: true,
+  },
+  needsProfileSetup: {
+    type: Boolean,
+    default: false,
+  },
+  codeGivenOut: {
+    type: Boolean,
+    default: false,
+  },
   grade: {
     type: String,
     default: '',
